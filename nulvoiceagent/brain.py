@@ -257,7 +257,7 @@ def _reasoning_args(effort: str) -> list[str]:
 
 def _codex_chat(text: str, reset: bool) -> str:
     out_path = tempfile.mktemp(suffix=".txt", dir=str(config.CACHE_DIR))
-    sid = None if reset else _read_session()
+    sid = None if reset else _session_for_turn()
     model = ["-m", config.CHAT_MODEL] if config.CHAT_MODEL else []
     # `-C` is a top-level codex option; `exec resume` takes its options BEFORE the
     # session id + prompt and (unlike `exec`) accepts neither -s nor --color — it
@@ -346,7 +346,7 @@ def _split_system(text: str) -> tuple[str, str]:
 
 
 def _claude_chat(text: str, reset: bool) -> str:
-    sid = None if reset else _read_session()
+    sid = None if reset else _session_for_turn()
     # Claude Code reads a user turn full of [SYSTEM] instructions as a prompt to
     # REVIEW (it once answered an overheard fragment with a numbered critique of
     # the eavesdrop framing). So the framing rides in the system prompt and the
@@ -430,18 +430,68 @@ def _read_session() -> str | None:
         return None
 
 
+def _meta_path():
+    return config.CHAT_SESSION_FILE.with_name(config.CHAT_SESSION_FILE.name + ".meta.json")
+
+
+def _read_meta() -> dict:
+    try:
+        with open(_meta_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_meta(d: dict) -> None:
+    try:
+        with open(_meta_path(), "w", encoding="utf-8") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
+
+
 def _write_session(sid: str) -> None:
     try:
         config.CHAT_SESSION_FILE.write_text(sid, encoding="utf-8")
     except OSError:
         pass
+    # Re-writing the SAME id (the fallback restoring the primary's session) keeps
+    # its age/turn count; a new id starts a new lifetime.
+    if _read_meta().get("sid") != sid:
+        _write_meta({"sid": sid, "created": time.time(), "turns": 0})
+
+
+def _session_for_turn() -> str | None:
+    """The saved session id to resume this turn, or None to start fresh. Rotates
+    (forgets) the session once it's older than CHAT_SESSION_MAX_HOURS or has had
+    CHAT_SESSION_MAX_TURNS turns, because a resumed session re-sends its whole
+    history every turn and its cost grows without bound."""
+    sid = _read_session()
+    if not sid:
+        return None
+    meta = _read_meta()
+    if meta.get("sid") != sid:          # legacy / unknown session: its lifetime starts now
+        meta = {"sid": sid, "created": time.time(), "turns": 0}
+    age_h = (time.time() - float(meta.get("created", time.time()))) / 3600
+    turns = int(meta.get("turns", 0))
+    too_old = config.CHAT_SESSION_MAX_HOURS > 0 and age_h >= config.CHAT_SESSION_MAX_HOURS
+    too_long = config.CHAT_SESSION_MAX_TURNS > 0 and turns >= config.CHAT_SESSION_MAX_TURNS
+    if too_old or too_long:
+        _log(f"session: rotating {sid[:8]} (age {age_h:.1f}h, {turns} turns) -> fresh session")
+        reset_session()
+        return None
+    meta["turns"] = turns + 1
+    _write_meta(meta)
+    return sid
 
 
 def reset_session() -> None:
-    try:
-        config.CHAT_SESSION_FILE.unlink()
-    except OSError:
-        pass
+    for p in (config.CHAT_SESSION_FILE, _meta_path()):
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 _CHAT = {"hermes": _hermes_chat, "claude": _claude_chat, "codex": _codex_chat}
@@ -496,6 +546,25 @@ def chat(text: str, reset: bool = False) -> str:
     return _chat_dispatch(text, reset)
 
 
+def _stateless_chat(text: str) -> str:
+    """One self-contained turn on a FRESH session that is then thrown away: the
+    saved conversation is neither resumed nor replaced. Used for passive listening,
+    where each overheard line used to resume (and grow) the main chat session —
+    re-sending the whole thread for every line he said on stream."""
+    saved_sid, saved_meta = _read_session(), _read_meta()
+    try:
+        return _chat_dispatch(text, True)
+    finally:
+        reset_session()
+        if saved_sid:
+            try:
+                config.CHAT_SESSION_FILE.write_text(saved_sid, encoding="utf-8")
+            except OSError:
+                pass
+            if saved_meta:
+                _write_meta(saved_meta)
+
+
 # --- passive listening ("eavesdrop") ----------------------------------------- #
 # The overheard text comes FIRST and the [SYSTEM] framing is APPENDED (same
 # convention as _action_hint) so the distiller's hint-stripper keeps what
@@ -521,7 +590,7 @@ _EAVESDROP_HINT = (
 
 def eavesdrop(text: str) -> str:
     """One overheard-utterance turn: an in-character interjection, or PASS."""
-    return _chat_dispatch(text + _EAVESDROP_HINT + _style_hint(), False)
+    return _stateless_chat(text + _EAVESDROP_HINT + _style_hint())
 
 
 # Follow-up: he spoke within a couple of seconds of her interjection, so he's
@@ -551,7 +620,7 @@ def eavesdrop_reply(text: str, history: list[tuple[str, str]] | None = None) -> 
             f"{'Trickery' if who == 'user' else 'You'}: {line}" for who, line in history)
         ctx = ("\n\n[SYSTEM] The exchange so far (you overheard his first line and "
                "butted in):\n" + lines)
-    return _chat_dispatch(text + ctx + _EAVESDROP_FOLLOWUP_HINT + _style_hint(), False)
+    return _stateless_chat(text + ctx + _EAVESDROP_FOLLOWUP_HINT + _style_hint())
 
 
 def is_pass(reply: str) -> bool:

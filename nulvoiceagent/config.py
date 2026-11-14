@@ -73,6 +73,15 @@ BRAIN_COOLDOWN_SECS = float(os.environ.get("NULVOICEAGENT_BRAIN_COOLDOWN_SECS", 
 # costs the ~13s retry loop, so keep it comfortably long.
 BRAIN_COOLDOWN_MAX_SECS = float(os.environ.get("NULVOICEAGENT_BRAIN_COOLDOWN_MAX_SECS", "3600"))
 
+# --- chat session rotation ---------------------------------------------------
+# The codex/claude chat brains resume ONE saved session every turn, and a resumed
+# session re-sends its whole history. Left alone it grows forever: one thread ran
+# from 2026-10-24 to 2026-11-14 and cost ~1M tokens per turn, maxing the Codex 5h
+# limit. Start a fresh session once the saved one is this old or has this many turns.
+# 0 disables that limit.
+CHAT_SESSION_MAX_HOURS = float(os.environ.get("NULVOICEAGENT_CHAT_SESSION_MAX_HOURS", "8"))
+CHAT_SESSION_MAX_TURNS = int(os.environ.get("NULVOICEAGENT_CHAT_SESSION_MAX_TURNS", "40"))
+
 # --- memory distiller --------------------------------------------------------
 # Hermes' own auto-memory never fires on the voice path: its "consider writing
 # memory" nudge counts user turns WITHIN a session (nudge_interval, default 10),
