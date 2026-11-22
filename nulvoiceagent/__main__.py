@@ -309,7 +309,10 @@ def _handle_chat(text: str, reset: bool = False) -> None:
             reply = reply or f"I couldn't run {action}."
     if ask:
         pane, msg = ask
-        res = dispatch.send_named(pane, msg)
+        # Hermes rewrites the message and may drop "add screenshot", so honor it
+        # from what was actually said too.
+        from . import clipshot
+        res = dispatch.send_named(pane, msg, attach=clipshot.extract(text)[1])
         _log(f"ask: {pane!r} <- {msg!r}  -> {None if res is None else (res.ok, res.say)}")
         if res is None:
             reply = (reply or "") + f" (But I couldn't find a pane named {pane}.)"
@@ -391,6 +394,15 @@ def main(argv: list[str]) -> int:
     if cmd == "claude":
         from . import sessions
         return sessions.main(rest)
+
+    # clipboard-image keeper for "add screenshot" (run by `wl-paste --watch` via
+    # bin/nulclipshot-watch on every clipboard change) + a debug lookup.
+    if cmd in ("clipshot-save", "clipshot-latest"):
+        from . import clipshot
+        path = clipshot.save_clipboard_image() if cmd == "clipshot-save" else clipshot.latest()
+        if path is not None:
+            print(path)
+        return 0
 
     # Voice modes run as their own process group so an interrupting hotkey can
     # take the whole group (Python + pw-play) down in one killpg — barge-in.

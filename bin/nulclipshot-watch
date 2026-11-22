@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Keeps every image that lands on the clipboard (Spectacle region grabs) in
+# ~/.cache/nulvoiceagent/clipshots so voice "add screenshot" can attach the
+# latest one even after text was copied since. Run by nulvoiceagent-clipshot.service.
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+exec wl-paste --watch "$HERE/bin/nulvoiceagent" clipshot-save

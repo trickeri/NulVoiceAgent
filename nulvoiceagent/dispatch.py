@@ -27,7 +27,7 @@ import time
 from difflib import SequenceMatcher
 from typing import Optional
 
-from . import config
+from . import clipshot, config
 
 # --------------------------------------------------------------------------- #
 # result type — a parsed intent the CLI layer executes + speaks                #
@@ -680,7 +680,7 @@ def pane_busy(pane: str) -> bool:
     return bool(_RE_BUSY.search(cp.stdout))
 
 
-def send(pane: str, payload: str) -> bool:
+def send(pane: str, payload: str, image: Optional[str] = None) -> bool:
     """Bracketed-paste `payload` into `pane`, then submit with Enter. Bracketed
     paste (-p) makes a TUI like Claude Code treat a multiline payload as one paste
     rather than executing each line; the separate Enter submits it.
@@ -695,6 +695,14 @@ def send(pane: str, payload: str) -> bool:
     if pane_busy(pane):
         _tmux("send-keys", "-t", pane, "Escape")
         time.sleep(config.DISPATCH_INTERRUPT_DELAY)
+    if image:
+        # A paste that is ONLY an image path becomes "[Image #N]" in Claude Code
+        # (mixed into text it stays a plain path) — so paste it on its own first.
+        if _tmux("set-buffer", "-b", "va_dispatch", "--", image).returncode != 0:
+            return False
+        _tmux("paste-buffer", "-p", "-d", "-b", "va_dispatch", "-t", pane)
+        time.sleep(config.DISPATCH_ENTER_DELAY)
+        payload = " " + payload
     if _tmux("set-buffer", "-b", "va_dispatch", "--", payload).returncode != 0:
         return False
     _tmux("paste-buffer", "-p", "-d", "-b", "va_dispatch", "-t", pane)
@@ -1200,18 +1208,26 @@ def _mark_voice(pane: str) -> None:
         pass
 
 
-def _do_send(key: str, payload: str, targets: dict) -> Result:
+def _do_send(key: str, payload: str, targets: dict, attach: bool = False) -> Result:
     pane = targets[key]["pane"]
     if not pane_alive(pane):
         return Result(False, f"{key}'s pane is gone.")
     _stash_payload(payload)          # remember it for a follow-up "send it to <name>"
-    if not send(pane, payload):
+    # "add screenshot" anywhere in the message -> attach the newest clipboard image
+    payload, asked = clipshot.extract(payload)
+    image = None
+    if asked or attach:
+        shot = clipshot.latest()
+        image = str(shot) if shot else None
+    if not send(pane, payload, image=image):
         return Result(False, f"I couldn't reach {key}.")
     _mark_voice(pane)                # tell the done-announcer this task is voice-initiated
+    if (asked or attach) and image is None:
+        return Result(True, f"Sent to {key}, but I couldn't find a screenshot.")
     return Result(True, _ack(key))
 
 
-def send_named(name: str, payload: str) -> Optional[Result]:
+def send_named(name: str, payload: str, attach: bool = False) -> Optional[Result]:
     """Resolve a spoken pane name to a registered target and dispatch payload to
     it. Returns the Result, or None if no registered pane matches. Used by the
     Hermes `[[ask: <pane> | <msg>]]` forwarding so the chat brain can hand an
@@ -1223,4 +1239,4 @@ def send_named(name: str, payload: str) -> Optional[Result]:
         if picked is None:
             return None
         key = picked[0]            # Hermes already split the message; keep it
-    return _do_send(key, payload, targets)
+    return _do_send(key, payload, targets, attach=attach)
