@@ -22,6 +22,7 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 import time
 from difflib import SequenceMatcher
 from typing import Optional
@@ -524,6 +525,100 @@ def _match_key(spoken: str, targets: dict) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Codex fallback for mis-heard pane names                                      #
+#                                                                              #
+# The fuzzy matcher above is deliberately strict (a wrong match pastes into the #
+# wrong pane), so ASR manglings like "UI Claw" (UI Claude), "Mega Jam Claude"   #
+# (MEGAJAM Claude) or "three D model Claude" used to end at "I don't have a     #
+# pane named …". Before giving up, ask Codex to pick from the REGISTERED names  #
+# only (schema enum, so it can't invent a pane) and to split off the message —  #
+# the regex often swallows the payload into the target when there's no "to".   #
+# Only runs on that failure path, so normal routing pays no latency.            #
+# --------------------------------------------------------------------------- #
+_RESOLVE_TIMEOUT = 30.0  # seconds; on timeout we just report the unknown pane
+
+
+def _vlog(line: str) -> None:
+    try:
+        config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(config.CACHE_DIR / "nulvoiceagent.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')}  {line}\n")
+    except OSError:
+        pass
+
+
+def _faithful(message: str, utterance: str) -> bool:
+    """Codex's split-off message must be the user's own words, not a rewrite: at
+    least 80% of its tokens have to appear in what was actually said."""
+    mt, ut = _norm(message).split(), set(_norm(utterance).split())
+    return bool(mt) and sum(t in ut for t in mt) / len(mt) >= 0.8
+
+
+def _codex_pick_pane(utterance: str, spoken: str, targets: dict) -> Optional[tuple[str, str]]:
+    """Ask Codex which registered pane a mis-heard name meant. Returns
+    (key, message) — message is "" when Codex couldn't split it faithfully — or
+    None when Codex says none fit / is unavailable."""
+    names = sorted(targets)
+    if not names:
+        return None
+    schema = {
+        "type": "object",
+        "properties": {
+            "pane": {"type": "string", "enum": names + ["none"]},
+            "message": {"type": "string"},
+        },
+        "required": ["pane", "message"],
+        "additionalProperties": False,
+    }
+    prompt = (
+        "A voice command was meant for one of these named terminal panes, but "
+        "speech-to-text may have mangled the pane name (e.g. 'Claw'/'Clod' = "
+        "'Claude', 'Mega Jam' = 'MEGAJAM', 'three D' = '3D', fillers like 'uh').\n"
+        f"Registered panes: {names}\n"
+        f"Utterance: {utterance!r}\n"
+        f"Heard pane name (may also contain part of the message): {spoken!r}\n"
+        "Set 'pane' to the registered pane the speaker clearly meant, or 'none' if "
+        "no pane is a plausible match — never guess between two similar panes. "
+        "Set 'message' to the words meant for that pane, copied VERBATIM from the "
+        "utterance with only the addressing part (e.g. 'tell X to') removed; do "
+        "not reword, summarize or fix it."
+    )
+    try:
+        sf = tempfile.mktemp(suffix=".json", dir=str(config.CACHE_DIR))
+        out = tempfile.mktemp(suffix=".txt", dir=str(config.CACHE_DIR))
+        with open(sf, "w") as f:
+            json.dump(schema, f)
+        cmd = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check",
+               "--color", "never", "-C", str(config.REPO_DIR),
+               "--output-schema", sf, "--output-last-message", out]
+        if config.CMD_REASONING:
+            cmd += ["-c", f"model_reasoning_effort={config.CMD_REASONING}"]
+        if config.CMD_MODEL:
+            cmd += ["-m", config.CMD_MODEL]
+        t0 = time.monotonic()
+        subprocess.run(cmd + [prompt], capture_output=True, text=True,
+                       timeout=_RESOLVE_TIMEOUT)
+        with open(out, encoding="utf-8") as f:
+            raw = f.read()
+        for p in (sf, out):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        d = json.loads(m.group(0)) if m else {}
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        _vlog(f"pane-resolve: codex failed for {spoken!r}: {e}")
+        return None
+    key, message = d.get("pane", "none"), (d.get("message") or "").strip()
+    _vlog(f"pane-resolve: {spoken!r} -> {key!r} msg={message!r} "
+          f"({time.monotonic() - t0:.1f}s)")
+    if key not in targets:
+        return None
+    return key, (message if _faithful(message, utterance) else "")
+
+
+# --------------------------------------------------------------------------- #
 # tmux plumbing                                                                #
 # --------------------------------------------------------------------------- #
 def _tmux(*args: str) -> subprocess.CompletedProcess:
@@ -999,9 +1094,12 @@ def try_route(text: str) -> Optional[Result]:
             amb = ambiguous_matches(tgt, targets)
             if amb:
                 return Result(False, f"Which one — {or_join(amb)}?")
-            if _resembles_pane(tgt, targets):
+            if not _resembles_pane(tgt, targets):
+                return None
+            picked = _codex_pick_pane(text, tgt, targets)
+            if picked is None:
                 return Result(False, f"I don't have a pane named {tgt}.")
-            return None
+            key = picked[0]
         payload = _read_stash()
         if not payload:
             return Result(False, f"I don't have a recent message to send. Say, tell "
@@ -1027,12 +1125,43 @@ def try_route(text: str) -> Optional[Result]:
         # the payload so a follow-up "send it to <correct name>" works. Don't fall
         # to chat — that's where Hermes ad-libbed / misfired into an OBS action.
         if _resembles_pane(tgt, targets):
+            # Last resort before giving up: Codex reads the mangled name against
+            # the registered panes (it can only pick a real one, or none).
+            picked = _codex_pick_pane(text, tgt, targets)
+            if picked is not None:
+                key, msg = picked
+                return _do_send(key, msg or payload, targets)
             _stash_payload(payload)
             return Result(False, f"I don't have a pane named {tgt}.")
         return None  # "tell me about X" etc. -> let chat handle it
 
     # --- a registered name explicitly appears in the utterance --------------
-    return _name_in_text(text, targets)
+    res = _name_in_text(text, targets)
+    if res is not None:
+        return res
+
+    # --- "tell <mangled name> <payload>" with NO separator ("Tell Mega Jim Cod
+    # the jet ski needs more drag") never matches _RE_DISPATCH, so it used to go
+    # straight to chat. If an agent-ish word sits near the front, let Codex try
+    # to split it into pane + message; when it says none, chat handles it as before.
+    m = _RE_TELL_LOOSE.match(text)
+    if m and targets:
+        head = _norm(m.group(1)).split()[:6]
+        if head and head[0] not in _CHAT_TARGETS and any(t in _AGENTISH or _ratio(t, "claude") >= 0.6 or _ratio(t, "codex") >= 0.7
+               for t in head):
+            picked = _codex_pick_pane(text, " ".join(head), targets)
+            if picked is not None and picked[1]:
+                return _do_send(picked[0], picked[1], targets)
+    return None
+
+
+# How ASR renders "Claude"/"Codex" when it gets them wrong — gate for the loose
+# no-separator "tell …" path above (only decides whether to ASK Codex).
+_AGENTISH = {"claude", "claw", "clawed", "claud", "cloud", "clod", "clyde",
+             "cod", "codex", "codec", "codecs"}
+_RE_TELL_LOOSE = re.compile(
+    r"^(?:hey\s+)?(?:can you\s+|could you\s+|would you\s+|please\s+)?"
+    r"(?:tell|ask)\s+(.+)$", re.IGNORECASE | re.DOTALL)
 
 
 def handle(text: str) -> Result:
@@ -1090,5 +1219,8 @@ def send_named(name: str, payload: str) -> Optional[Result]:
     targets = load()
     key = _match_key(name, targets)
     if key is None:
-        return None
+        picked = _codex_pick_pane(f"tell {name} to {payload}", name, targets)
+        if picked is None:
+            return None
+        key = picked[0]            # Hermes already split the message; keep it
     return _do_send(key, payload, targets)
