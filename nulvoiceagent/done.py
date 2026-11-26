@@ -103,6 +103,27 @@ def _log(line: str) -> None:
         pass
 
 
+_REBOOT_PREP = os.path.expanduser("~/.cache/nulagentmon/reboot.json")
+
+
+def _in_reboot_prep() -> bool:
+    """This pane is part of a running Nul Agent Monitor reboot prep
+    (`nulagentmon-reboot`, "prepare for reboot"). That speaks one summary for all
+    of them, so the per-agent announcements stay quiet."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return False
+    try:
+        with open(_REBOOT_PREP, encoding="utf-8") as f:
+            st = json.load(f)
+        if not st.get("active"):
+            return False
+        os.kill(int(st["pid"]), 0)
+        return any(a.get("pane") == pane for a in st.get("agents", []))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # runtime mute (taskbar agent-state context menu / `nulvoiceagent done-mute`)     #
 # --------------------------------------------------------------------------- #
@@ -732,6 +753,9 @@ def run_detached(payload: dict, default_who: str = "Claude") -> None:
         return
     if not config.DONE_ENABLE or is_muted():
         return                       # don't even fork when off / muted
+    if _in_reboot_prep():
+        _log("skip detach: reboot prep is running for this pane")
+        return
     try:
         pid = os.fork()
     except OSError:

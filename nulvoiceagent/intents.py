@@ -1201,6 +1201,61 @@ def try_record(text: str) -> Optional[Intent]:
     return Intent("", [])            # the countdown already said it all
 
 
+# --- Reboot prep: every agent commits + pushes, then its session is ended ----- #
+# "prepare for reboot" -> nulagentmon-reboot start (Nul Agent Monitor's reboot.py):
+# pastes a wrap-up message into every Claude/Codex tmux pane, watches each one's
+# transcript for REBOOT-READY and closes that session; speaks one summary at the
+# end. "cancel reboot prep" stops it (agents already told still push, but nothing
+# more gets closed). Whole-utterance only: everything besides the trigger words
+# must be filler, so talking ABOUT a reboot stays chat.
+_REBOOT_WORDS = {"reboot", "reboots", "rebooting", "restart", "restarting"}
+_REBOOT_PREP = {"prepare", "prep", "prepping", "preparing", "ready"}  # "ready" only with "get"
+_REBOOT_CANCEL = {"cancel", "abort", "stop", "nevermind"}
+_REBOOT_FILLER = {
+    "hey", "hermes", "ok", "okay", "so", "please", "can", "you", "could", "would",
+    "the", "a", "an", "for", "to", "get", "everyone", "everything", "all", "agents",
+    "agent", "sessions", "session", "claudes", "computer", "pc", "machine", "system",
+    "we", "need", "gotta", "have", "i", "im", "m", "lets", "let", "s", "us", "it",
+    "now", "and", "time", "our", "my", "a", "go", "mind", "never", "prep", "of",
+}
+
+
+def _reboot_cli(*args: str) -> dict:
+    try:
+        out = subprocess.run([os.path.expanduser("~/.local/bin/nulagentmon-reboot"), *args],
+                             capture_output=True,
+                             text=True, timeout=30).stdout
+        return json.loads(out.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return {"ok": False, "error": "unreachable"}
+
+
+def try_reboot_prep(text: str) -> Optional[Intent]:
+    toks = _norm(text).replace("re boot", "reboot").split()
+    words = set(toks)
+    if not toks or len(toks) > 12 or not (_REBOOT_WORDS & words):
+        return None
+    if any(t not in _REBOOT_WORDS | _REBOOT_PREP | _REBOOT_CANCEL | _REBOOT_FILLER
+           for t in toks):
+        return None
+    if _REBOOT_CANCEL & words or {"never", "mind"} <= words:
+        res = _reboot_cli("cancel")
+        # the worker says "Reboot prep cancelled." itself
+        return Intent("" if res.get("ok") else "Reboot prep isn't running.", [])
+    if not (_REBOOT_PREP - {"ready"}) & words and not {"get", "ready"} <= words:
+        return None              # "reboot the computer" / "I'm ready, restart" aren't this
+    res = _reboot_cli("start")
+    n = res.get("count", 0)
+    if not res.get("ok"):
+        if res.get("error") == "already running":
+            return Intent("Reboot prep is already running.", [])
+        return Intent("I couldn't reach the agent monitor.", [])
+    if n == 0:
+        return Intent("No agents are running. Ready to reboot.", [])
+    who = "the agent" if n == 1 else f"all {n} agents"
+    return Intent(f"Telling {who} to commit and push. I'll close each one when it's done.", [])
+
+
 # Registered parsers, tried in order. Order matters: resize (needs a resize verb +
 # existing-doc words) is checked before new (needs a create verb) — they're
 # otherwise mutually exclusive. try_clip is near the front — a unique bare word.
@@ -1214,6 +1269,7 @@ _PARSERS: list[Parser] = [
     try_narrate,
     try_voice_switch,
     try_clip,
+    try_reboot_prep,
     try_translate,
     try_stream_command,
     try_obs_camera_bg,
