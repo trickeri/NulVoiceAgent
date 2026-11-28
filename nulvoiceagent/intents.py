@@ -1251,7 +1251,9 @@ def try_reboot_prep(text: str) -> Optional[Intent]:
             return Intent("Reboot prep is already running.", [])
         return Intent("I couldn't reach the agent monitor.", [])
     if n == 0:
-        return Intent("No agents are running. Ready to reboot.", [])
+        # the worker still sweeps git worktrees and speaks the result itself
+        return Intent("No agents are running. Checking worktrees." if res.get("worktrees")
+                      else "No agents are running. Ready to reboot.", [])
     who = "the agent" if n == 1 else f"all {n} agents"
     return Intent(f"Telling {who} to commit and push. I'll close each one when it's done.", [])
 
