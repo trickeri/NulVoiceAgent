@@ -625,6 +625,23 @@ def _tmux(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(("tmux", *args), capture_output=True, text=True)
 
 
+_AGENT_MONITOR_HINT = os.path.expanduser("~/.cache/nulagentmon/active-pane.json")
+
+
+def _agent_monitor_pane() -> Optional[str]:
+    """The card selected in Nul Agent Monitor, if its window has focus right now
+    (a heartbeat older than 4 s means it lost focus or died)."""
+    try:
+        with open(_AGENT_MONITOR_HINT) as f:
+            d = json.load(f)
+        pane = d.get("pane")
+        if pane and time.time() - float(d.get("ts", 0)) < 4 and pane_alive(pane):
+            return pane
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def active_pane() -> Optional[str]:
     """The pane the user is actually looking at.
 
@@ -635,7 +652,14 @@ def active_pane() -> Optional[str]:
     Ghostty windows are open. Fall back to the most recently active client when
     none reports focus (focus events unavailable). Never use a bare
     `display-message -p` with no client — it picks an arbitrary (possibly
-    detached) session."""
+    detached) session.
+
+    Exception: while Nul Agent Monitor has focus with a card selected, that card's
+    pane is "this pane". The monitor heartbeats ~/.cache/nulagentmon/active-pane.json
+    about once a second while that's true and deletes it otherwise."""
+    hinted = _agent_monitor_pane()
+    if hinted:
+        return hinted
     cp = _tmux("list-clients", "-F", "#{client_activity}\t#{client_flags}\t#{client_name}")
     rows = [ln.split("\t", 2) for ln in cp.stdout.splitlines() if ln.count("\t") >= 2]
     if not rows:
