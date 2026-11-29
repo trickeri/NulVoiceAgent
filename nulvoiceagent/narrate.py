@@ -149,11 +149,14 @@ def _selection_fallback() -> str:
     anywhere, possibly hours ago — so this is only ever a fallback for apps we
     can't inspect, never the browser (where CDP gives us a truly live selection).
     """
-    for args in (["wl-paste", "--primary", "--no-newline"],
-                 ["wl-paste", "--no-newline"]):
+    # `--type text` so an image on the clipboard (clipshot screenshots) is
+    # skipped rather than handed back as PNG bytes; UnicodeDecodeError is the
+    # belt-and-braces for any other non-UTF-8 payload.
+    for args in (["wl-paste", "--primary", "--no-newline", "--type", "text"],
+                 ["wl-paste", "--no-newline", "--type", "text"]):
         try:
             r = subprocess.run(args, capture_output=True, text=True, timeout=3)
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
             continue
         text = (r.stdout or "").strip()
         # A bare URL is almost always a stale address-bar highlight, not prose.
