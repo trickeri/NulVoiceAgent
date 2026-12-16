@@ -181,10 +181,50 @@ def _pick_window(sel: str, wins: list) -> Optional[dict]:
     return next((w for w in wins if w["window"].lower() == s or w["window"].split(":")[0].lower() == s), None)
 
 
-def start_in_pane(where: str, cwd: str, name: str, tool: str = "claude") -> dict:
+# The window new voice-started sessions go to ("spin one up in the master pane").
+MASTER_WINDOW = next(iter(_DEFAULT_WINDOW_RULES))
+# Where voice-started sessions may run; anything else falls back to the first root.
+PROJECT_ROOTS = ("~/programming", "~/gameprod")
+
+
+def master_empty_panes() -> Optional[int]:
+    """How many empty panes the master window has, or None when it isn't open."""
+    win = _pick_window(MASTER_WINDOW, windows()["windows"])
+    return None if win is None else len(win["empty_panes"])
+
+
+def project_dirs() -> list[str]:
+    """The roots plus their immediate project folders, as ~ paths."""
+    import os
+    out = []
+    for root in PROJECT_ROOTS:
+        try:
+            kids = sorted(e.name for e in os.scandir(os.path.expanduser(root))
+                          if e.is_dir() and not e.name.startswith("."))
+        except OSError:
+            continue
+        out += [root] + [f"{root}/{k}" for k in kids]
+    return out
+
+
+def start_in_master(name: str, cwd: str, prompt: str) -> dict:
+    """Start a Claude in the first empty pane of the master window, with `prompt`
+    as its first message. An unknown/out-of-bounds dir becomes ~/programming."""
+    import os
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in PROJECT_ROOTS]
+    path = os.path.realpath(os.path.expanduser(cwd.strip() or PROJECT_ROOTS[0]))
+    if not os.path.isdir(path) or not any(path == r or path.startswith(r + os.sep) for r in roots):
+        path = roots[0]
+    return start_in_pane(f"empty:{MASTER_WINDOW}", path, name, prompt=prompt)
+
+
+def start_in_pane(where: str, cwd: str, name: str, tool: str = "claude",
+                  prompt: str = "") -> dict:
     """Start an agent in an EXISTING pane and name it. `where` = a pane id, or
     'empty' / 'empty:<window selector>' to take the first empty pane (in that
-    window). The pane must be an idle shell; we never type into a running program."""
+    window). The pane must be an idle shell; we never type into a running program.
+    `prompt` is handed to the CLI as its opening message (so there's no waiting for
+    the TUI to come up before pasting)."""
     import os
     import shlex
     cwd = os.path.expanduser(cwd)
@@ -214,7 +254,11 @@ def start_in_pane(where: str, cwd: str, name: str, tool: str = "claude") -> dict
     if dispatch._match_key(name, dispatch.load()) == name:
         return {"ok": False, "error": f"a pane named {name!r} already exists"}
     dispatch.register(name, pane)
-    dispatch.run_in_pane(pane, f"cd {shlex.quote(cwd)} && {config.SESSION_LAUNCH[tool]}")
+    command = f"cd {shlex.quote(cwd)} && {config.SESSION_LAUNCH[tool]}"
+    prompt = " ".join("".join(c if c.isprintable() else " " for c in prompt).split())
+    if prompt:
+        command += f" {shlex.quote(prompt)}"
+    dispatch.run_in_pane(pane, command)
     w, p = allp[pane]
     return {"ok": True, "pane": pane, "name": name, "cwd": cwd, "tool": tool,
             "window": w["window"], "position": p["position"]}

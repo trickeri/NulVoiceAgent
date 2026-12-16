@@ -11,13 +11,14 @@ class RoutingTests(unittest.TestCase):
     def test_voice_skill_is_supplied_with_current_actions_and_panes(self):
         with patch.object(brain.dispatch, 'load', return_value={'Krita Codex': {}}), \
              patch.object(brain, '_style_hint', return_value=''), \
+             patch.object(brain, '_start_hint', return_value=''), \
              patch.object(brain, '_chat_dispatch', return_value='Opening. [[do: krita.launch]]') as run:
-            reply, action, ask = brain.chat_act('open Krita', ['krita.launch'])
+            reply, action, ask, start = brain.chat_act('open Krita', ['krita.launch'])
         prompt = run.call_args.args[0]
         self.assertIn(brain._command_skill_hint(), prompt)
         self.assertIn('Krita Codex', prompt)
         self.assertIn('krita.launch', prompt)
-        self.assertEqual((reply, action, ask), ('Opening.', 'krita.launch', None))
+        self.assertEqual((reply, action, ask, start), ('Opening.', 'krita.launch', None, None))
 
     def test_passive_speech_does_not_receive_command_skill(self):
         with patch.object(brain, '_style_hint', return_value=''), \

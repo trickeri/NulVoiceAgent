@@ -49,8 +49,9 @@ class HistoryTests(unittest.TestCase):
         reply_raw = f"Sending it over. [[ask: 3D model Claude | #{a}]]"
         with patch.object(brain.dispatch, "load", return_value={"3D model Claude": {}}), \
              patch.object(brain, "_style_hint", return_value=""), \
+             patch.object(brain, "_start_hint", return_value=""), \
              patch.object(brain, "_chat_dispatch", return_value=reply_raw) as run:
-            reply, action, ask = brain.chat_act("send that message to 3D model Claude", [])
+            reply, action, ask, start = brain.chat_act("send that message to 3D model Claude", [])
         self.assertIn(f"#{a} ", run.call_args.args[0])
         self.assertEqual(ask[0], "3D model Claude")
         self.assertTrue(ask[1].startswith("We need to fix the texturing"))

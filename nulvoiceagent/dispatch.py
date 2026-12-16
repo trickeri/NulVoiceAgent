@@ -955,6 +955,9 @@ _RE_TARGET_FILLER = re.compile(
     re.IGNORECASE)
 
 
+_RE_MASTER = re.compile(r"\bmaster\b", re.IGNORECASE)
+
+
 def _session_target(text: str, targets: dict) -> tuple[Optional[str], Optional[str]]:
     """Resolve which pane to start the session in. Returns (pane_id, registered_name).
 
@@ -972,6 +975,11 @@ def _session_target(text: str, targets: dict) -> tuple[Optional[str], Optional[s
             key = _match_key(phrase, targets)
             if key is not None:
                 return targets[key]["pane"], key
+            if _RE_MASTER.search(phrase):
+                from . import sessions
+                win = sessions._pick_window(sessions.MASTER_WINDOW, sessions.windows()["windows"])
+                empty = win["empty_panes"] if win else []
+                return (empty[0] if empty else None), "the master window"
     return active_pane(), None
 
 
@@ -1022,7 +1030,8 @@ def try_route(text: str) -> Optional[Result]:
             return Result(False, "Which one — a Claude session or a Codex session?")
         tool = "claude" if has_claude else "codex"
         if pane is None:
-            return Result(False, "I can't tell which pane to start it in.")
+            return Result(False, f"There's no empty pane in {matched_name}." if matched_name
+                          else "I can't tell which pane to start it in.")
         if not run_in_pane(pane, config.SESSION_LAUNCH.get(tool, tool)):
             return Result(False, "That pane is gone.")
         where = f"in {matched_name}" if matched_name else "here"
@@ -1249,6 +1258,23 @@ def _do_send(key: str, payload: str, targets: dict, attach: bool = False) -> Res
     if (asked or attach) and image is None:
         return Result(True, f"Sent to {key}, but I couldn't find a screenshot.")
     return Result(True, _ack(key))
+
+
+def start_claude(name: str, cwd: str, request: str) -> tuple[bool, str]:
+    """Start a new Claude in the master window for a `[[start: …]]` directive. If a
+    pane already has exactly that name, the request goes to it instead. Returns
+    (ok, what went wrong)."""
+    from . import sessions
+    targets = load()
+    if _match_key(name, targets) == name:
+        res = _do_send(name, request, targets)
+        return res.ok, "" if res.ok else res.say.rstrip(".")
+    out = sessions.start_in_master(name, cwd, request)
+    if not out.get("ok"):
+        return False, out.get("error", "it didn't start")
+    _stash_payload(request)
+    _mark_voice(out["pane"])         # announce it when it finishes, like a routed request
+    return True, ""
 
 
 def send_named(name: str, payload: str, attach: bool = False) -> Optional[Result]:

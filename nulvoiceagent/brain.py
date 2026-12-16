@@ -643,6 +643,12 @@ _ASK_RE = re.compile(r"\[\[\s*ask:\s*([^|\]]+?)\s*\|\s*(.+?)\s*\]\]",
                      re.IGNORECASE | re.DOTALL)
 
 
+# [[start: <name> | <dir> | <request>]] — no open pane owns the job, so start a new
+# Claude in an empty pane of the master window with the request as its first message.
+_START_RE = re.compile(r"\[\[\s*start:\s*([^|\]]+?)\s*\|\s*([^|\]]*?)\s*\|\s*(.+?)\s*\]\]",
+                       re.IGNORECASE | re.DOTALL)
+
+
 def _action_hint(names: list[str]) -> str:
     return (
         "\n\n[SYSTEM] Besides chatting, you can trigger these device/app actions "
@@ -693,6 +699,39 @@ def _ask_hint(panes: list[str]) -> str:
     )
 
 
+def _start_hint() -> str:
+    """Tell the brain it can start a new Claude in the master window when nothing
+    that's already open fits the request."""
+    from . import sessions
+    try:
+        empty = sessions.master_empty_panes()
+        dirs = sessions.project_dirs()
+    except Exception as e:  # noqa: BLE001 — never lose a turn over this hint
+        _log(f"start hint: skipped ({e})")
+        return ""
+    if empty is None:
+        return ("\n\n[SYSTEM] The master window (his eight-pane Ghostty terminal window) is not "
+                "open right now, so you can't start a new Claude in it.")
+    if not empty:
+        return ("\n\n[SYSTEM] The master window (his eight-pane Ghostty terminal window) is open "
+                "but has no empty pane, so you can't start a new Claude until he frees one.")
+    return (
+        f"\n\n[SYSTEM] The master window is open with {empty} empty pane(s). It is his "
+        "eight-pane Ghostty terminal window; he also calls it the master pane (often transcribed "
+        "'master pain'). You can start a new Claude Code session there. When he asks you to DO "
+        "something that no action covers and no open pane is the right owner for, do not say you "
+        "can't: append a FINAL line exactly like [[start: <Name> Claude | <directory> | <the full "
+        "request>]]. Also use it when he asks for a new Claude. Pick a short name for the subject "
+        "(e.g. 'Tiling Claude'), and the best directory from this list, or ~/programming if none "
+        "fits: " + ", ".join(dirs) + ". (This Linux desktop's window tiling, layers and KWin/Plasma "
+        "setup is ~/programming/ricescripts, NOT NulWinRice, which is for his Windows laptop; "
+        "this voice agent is ~/programming/NulVoiceAgent.) The new Claude hears nothing else, so if he refers to an "
+        "earlier request, write that request out in full, with every detail he gave. Use at most "
+        "one of [[do:]], [[ask:]] and [[start:]], and keep your spoken reply a short "
+        "confirmation. Don't use it for ordinary chat or questions you can answer."
+    )
+
+
 def _norm_action(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", s.lower())
 
@@ -709,21 +748,25 @@ def _match_action(raw: str, names: list[str]) -> str | None:
 
 
 def chat_act(text: str, names: list[str],
-             reset: bool = False) -> tuple[str, str | None, tuple[str, str] | None]:
+             reset: bool = False) -> tuple[str, str | None, tuple[str, str] | None,
+                                           tuple[str, str, str] | None]:
     """Conversational reply that can ALSO act, in one LLM call.
 
-    The chat brain (Hermes by default) is handed two capabilities as system hints:
+    The chat brain (Hermes by default) is handed three capabilities as system hints:
       - the allowlisted action names — it may append a final `[[do: <name>]]` line;
       - the open tmux pane names — it may append `[[ask: <pane> | <request>]]` to
         hand a task it can't do itself to a named builder pane (e.g. a Claude Code
         session), which is how "have the build pane add a double jump" reaches it.
-    Both directives are parsed out here and returned to the caller, which validates
+      - the master window — it may append `[[start: <name> | <dir> | <request>]]` to
+        start a new Claude there when no open pane owns the job.
+    The directives are parsed out here and returned to the caller, which validates
     the name against the live allowlist / pane registry before doing anything — the
     model only ever names a target, it never reaches one itself. Returns
-    (spoken_reply, action_name_or_None, (pane, message)_or_None)."""
+    (spoken_reply, action_name_or_None, (pane, message)_or_None,
+    (name, dir, request)_or_None)."""
     panes = list(dispatch.load().keys())
     prompt = (text + _command_skill_hint() + _action_hint(names)
-              + _ask_hint(panes) + history.hint() + _style_hint())
+              + _ask_hint(panes) + _start_hint() + history.hint() + _style_hint())
     reply = _chat_dispatch(prompt, reset)
 
     action = None
@@ -739,7 +782,14 @@ def chat_act(text: str, names: list[str],
         ask = (a.group(1).strip(), history.resolve_ref(a.group(2).strip()))
         reply = _ASK_RE.sub("", reply).strip()
 
-    return reply, action, ask
+    start = None
+    s = _START_RE.search(reply)
+    if s:
+        if not ask:   # an open pane already has the job
+            start = (s.group(1).strip(), s.group(2).strip(), history.resolve_ref(s.group(3).strip()))
+        reply = _START_RE.sub("", reply).strip()
+
+    return reply, action, ask, start
 
 
 def classify(text: str, names: list[str]) -> dict:

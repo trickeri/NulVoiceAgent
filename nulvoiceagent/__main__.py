@@ -225,7 +225,7 @@ def _route_toggle() -> None:
         _clear_turn()
 
 
-_HISTORY_KINDS = {"you", "agent", "route", "ask", "intent", "answer", "action"}
+_HISTORY_KINDS = {"you", "agent", "route", "ask", "start", "intent", "answer", "action"}
 
 
 def _log(line: str) -> None:
@@ -296,7 +296,7 @@ def _handle_chat(text: str, reset: bool = False) -> None:
     state.thinking()
     t0 = time.monotonic()
     try:
-        reply, action, ask = brain.chat_act(text, actions.names(), reset=reset)
+        reply, action, ask, start = brain.chat_act(text, actions.names(), reset=reset)
     except Exception as e:  # noqa: BLE001 — speak failures, don't crash the mic flow
         _log(f"brain error: {e}")
         tts.speak("Sorry, my brain isn't reachable right now.")
@@ -316,6 +316,11 @@ def _handle_chat(text: str, reset: bool = False) -> None:
         _log(f"ask: {pane!r} <- {msg!r}  -> {None if res is None else (res.ok, res.say)}")
         if res is None:
             reply = (reply or "") + f" (But I couldn't find a pane named {pane}.)"
+    if start:
+        ok, problem = dispatch.start_claude(*start)
+        _log(f"start: {start[0]!r} in {start[1]!r} <- {start[2]!r}  -> {'ok' if ok else problem}")
+        if not ok:
+            reply = f"I couldn't start {start[0]}: {problem}."   # don't speak the model's "on it"
     _log(f"agent: {reply}")
     tts.speak(reply or "Done.")
     _log(f"timing: stt={_STT_SECS:.2f}s brain={t_brain:.2f}s "

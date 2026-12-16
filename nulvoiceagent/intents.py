@@ -480,6 +480,49 @@ def try_sf_layer_named(text: str) -> Optional[Intent]:
                   ["sf-move-layer", needle, direction, str(count)])
 
 
+# "copy the tiling layout from layer minus three down to minus four and minus five"
+# -> sf-copy-tiles -3 -4 -5 (focused monitor). Parsed off the raw words, not _norm, because
+# ASR may write "-3". Longer than _MAX_CMD_WORDS on purpose: it needs a copy verb, a
+# layout word, "from <layer>" and "to <layer>", so a ramble can't satisfy it.
+_LAYER_WORD = {"zero": 0, **_COUNTWORD}
+_LAYER_NUM = r"(?:(?:minus|negative|-)\s*)?(?:" + "|".join(_LAYER_WORD) + r"|\d{1,2})\b"
+_LAYER_FILL = r"(?:the\s+|z\s+|layers?\s+)*"
+_RE_COPY_TILES = re.compile(
+    r"\b(?:copy|duplicate|clone)\b.*?\b(?:til(?:e|es|ing)|grid|layout)\b.*?"
+    rf"\bfrom\s+{_LAYER_FILL}(?P<src>{_LAYER_NUM}).*?"
+    rf"\b(?:to|onto|into)\s+{_LAYER_FILL}(?P<dst>{_LAYER_NUM}"
+    rf"(?:\s*(?:,|and|to)?\s*(?:and\s+)?{_LAYER_FILL}{_LAYER_NUM})*)")
+
+
+def _layer_numbers(words: str) -> list[int]:
+    """Spoken layer list -> ints. A sign carries along a list ("minus four and five"
+    = -4, -5)."""
+    out, neg = [], False
+    for m in re.finditer(_LAYER_NUM, words):
+        tok = m.group(0)
+        num = re.sub(r"^(?:minus|negative|-)\s*", "", tok)
+        neg = neg or num != tok
+        n = _LAYER_WORD[num] if num in _LAYER_WORD else int(num)
+        out.append(-n if neg else n)
+    return out
+
+
+def try_sf_copy_tiles(text: str) -> Optional[Intent]:
+    low = " ".join(re.sub(r"[^a-z0-9,\- ]", " ", (text or "").lower()).split())
+    if len(low.split()) > 35:
+        return None
+    m = _RE_COPY_TILES.search(low)
+    if not m:
+        return None
+    src = _layer_numbers(m.group("src"))[0]
+    dst = [n for n in dict.fromkeys(_layer_numbers(m.group("dst"))) if n != src]
+    if not dst:
+        return None
+    say = " and ".join(f"minus {-n}" if n < 0 else str(n) for n in dst)
+    return Intent(f"Copying that tiling to {say}.",
+                  ["sf-copy-tiles", str(src), *map(str, dst)])
+
+
 _RE_SF_FOCUS_DIR = re.compile(r"\b(left|right|up|above|down|below)\b", re.IGNORECASE)
 
 
@@ -1328,6 +1371,7 @@ _PARSERS: list[Parser] = [
     try_obs_scene,
     try_obs_overlay,
     try_sf_workspace,
+    try_sf_copy_tiles,
     try_sf_monitor,
     try_sf_layer_named,
     try_sf_layer,
