@@ -3,7 +3,7 @@
 The pieces this orchestrator wires together (all run locally on this box):
   - NulSpeech2Text STT  :48450  (POST /inference, multipart wav)
   - kokoromodel    TTS  :48490  (POST /speak -> audio/wav)
-  - the "brain": Codex (default), Hermes or Claude CLIs, all headless.
+  - the "brain": Claude (default, Opus), Codex or Hermes CLIs, all headless.
 
 Every value below can be overridden with a NULVOICEAGENT_* environment variable.
 The things that make the agent *yours* — its voice and its personality — live in
@@ -35,13 +35,22 @@ KOKORO_URL = os.environ.get("NULVOICEAGENT_KOKORO_URL", "http://127.0.0.1:48490/
 
 # --- brain selection ---------------------------------------------------------
 # Two independent brains:
-#   CHAT_BRAIN — conversation / "explore ideas". Default "codex": read-only
-#     codex exec. Alternatives: "hermes" (persistent memory) | "claude".
-#   CMD_BRAIN  — command-mode classifier. Default "codex": a strict schema-
-#     constrained classifier that only ever picks an allowlisted action name.
+#   CHAT_BRAIN — conversation / "explore ideas". Default "claude": read-only
+#     `claude -p`. Alternatives: "hermes" (persistent memory) | "codex".
+#   CMD_BRAIN  — command-mode classifier that only ever picks an allowlisted
+#     action name. Default "claude", or "codex".
 #     ("hermes" isn't used here — command mode must stay deterministic.)
-CHAT_BRAIN = os.environ.get("NULVOICEAGENT_CHAT_BRAIN", "codex").strip().lower()
-CMD_BRAIN = os.environ.get("NULVOICEAGENT_CMD_BRAIN", "codex").strip().lower()
+CHAT_BRAIN = os.environ.get("NULVOICEAGENT_CHAT_BRAIN", "claude").strip().lower()
+CMD_BRAIN = os.environ.get("NULVOICEAGENT_CMD_BRAIN", "claude").strip().lower()
+# Master switch for everything that spends Codex usage: the codex brain, the hermes
+# brain (its provider is Codex), and the Codex-first text processing in
+# brain.complete(). Off since 2026-12-15, until further notice: Trickery is saving
+# Codex for image generation and modeling cross-checks. While off, every one of those
+# paths runs on Claude instead, even with `--brain codex` or a *_BRAIN env var.
+CODEX_ENABLED = os.environ.get("NULVOICEAGENT_CODEX_ENABLED", "0").strip() not in ("0", "false", "")
+# Model for every Claude call (chat, commands, pane names, summaries, distiller).
+# The alias follows the newest Opus.
+CLAUDE_MODEL = os.environ.get("NULVOICEAGENT_CLAUDE_MODEL", "opus").strip()
 # Fallback brain when the primary is out of tokens / over its usage limit for the
 # session (or otherwise can't answer). Default "claude" — headless `claude -p`, a
 # DIFFERENT provider, so when the primary session runs dry we retry the SAME turn
@@ -49,12 +58,13 @@ CMD_BRAIN = os.environ.get("NULVOICEAGENT_CMD_BRAIN", "codex").strip().lower()
 # fallback (surface the error). Applies to chat + command.
 CHAT_FALLBACK = os.environ.get("NULVOICEAGENT_CHAT_FALLBACK", "claude").strip().lower()
 CMD_FALLBACK = os.environ.get("NULVOICEAGENT_CMD_FALLBACK", "claude").strip().lower()
-# Optional per-mode model overrides. Empty = let the CLI use its own default.
+# Optional per-mode model overrides. Empty = CLAUDE_MODEL on Claude, else the CLI's
+# own default.
 CHAT_MODEL = os.environ.get("NULVOICEAGENT_CHAT_MODEL", "").strip()
 CMD_MODEL = os.environ.get("NULVOICEAGENT_CMD_MODEL", "").strip()
-# Reasoning effort for the codex-backed paths (command-mode classify + the codex
-# chat backend). "low" is a good default for short spoken replies / a pick-one
-# classify. Passed as `-c model_reasoning_effort=<x>`. Empty = leave CLI default.
+# Reasoning effort. "low" is a good default for short spoken replies / a pick-one
+# classify. Passed as claude's `--effort` or codex's `-c model_reasoning_effort=<x>`.
+# Empty = leave CLI default.
 CMD_REASONING = os.environ.get("NULVOICEAGENT_CMD_REASONING", "low").strip()
 CHAT_REASONING = os.environ.get("NULVOICEAGENT_CHAT_REASONING", "low").strip()
 
@@ -94,8 +104,7 @@ HERMES_USER_FILE = HERMES_DIR / "memories" / "USER.md"
 DISTILL_WATERMARK = CACHE_DIR / "distill-watermark"  # last distilled message id
 DISTILL_BACKUP_DIR = CACHE_DIR / "distill-backups"
 DISTILL_DIFF_FILE = CACHE_DIR / "distill-last.diff"  # what the last run changed
-# Claude fallback model; the first attempt uses the Codex CLI's default model.
-DISTILL_MODEL = os.environ.get("NULVOICEAGENT_DISTILL_MODEL", "claude-sonnet-5").strip()
+DISTILL_MODEL = os.environ.get("NULVOICEAGENT_DISTILL_MODEL", CLAUDE_MODEL).strip()
 # Don't bother running for a handful of new messages.
 DISTILL_MIN_MESSAGES = int(os.environ.get("NULVOICEAGENT_DISTILL_MIN_MESSAGES", "10"))
 # Cap what we feed the distiller (most recent wins).
@@ -262,8 +271,7 @@ DONE_ENABLE = os.environ.get("NULVOICEAGENT_DONE_ENABLE", "1").strip() not in ("
 # How long to wait for you to start saying "summarize" after the confirmation
 # (the noise-gate onset timeout for that follow-up listen).
 DONE_LISTEN_SECS = float(os.environ.get("NULVOICEAGENT_DONE_LISTEN_SECS", "5.0"))
-# Claude fallback model for summaries; Codex CLI is always attempted first.
-DONE_SUMMARY_MODEL = os.environ.get("NULVOICEAGENT_DONE_SUMMARY_MODEL", "claude-haiku-4-5").strip()
+DONE_SUMMARY_MODEL = os.environ.get("NULVOICEAGENT_DONE_SUMMARY_MODEL", CLAUDE_MODEL).strip()
 # How long an announced completion stays summarizable. Completions are kept per
 # agent name, so with several Claudes running the one you ask about may have
 # finished a while before you get to it.

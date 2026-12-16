@@ -17,9 +17,9 @@ mic ─parec─▶ NulSpeech2Text (STT :48450) ─▶ BRAIN ─▶ kokoromodel (
 - **TTS** — a **Kokoro** server (`kokoromodel`) on `:48490` (`POST /speak` with
   `{"text","voice","speed","pitch"}` → `audio/wav`). Ships pointed at a **stock
   Kokoro voice** (`af_heart`); pick any voice in a profile.
-- **Brain** — pluggable, **no local LLM**. Default brain is **Codex CLI**, with **Claude CLI** as fallback.
-  Chat, command classification, summaries, and memory processing try Codex first.
-  Hermes is an optional chat backend.
+- **Brain** — pluggable, **no local LLM**. Everything runs on **Claude CLI** (Opus) by default:
+  chat, command classification, summaries, and memory processing. Codex and Hermes are
+  optional, and stay off until `NULVOICEAGENT_CODEX_ENABLED=1` (both spend Codex usage).
 
 It ships **neutral**: a stock voice and a plain, read-only persona. You make it
 yours with a **persona file** and **voice profiles** (below) — none of which live
@@ -64,8 +64,8 @@ panes), Codex, or Claude?"*
 - **Hermes** *(optional)* — the [Hermes agent](https://github.com/NousResearch/hermes-agent).
   Persistent memory + skills, and it's the brain that can hand a task to a named
   tmux pane. Needs one-time setup (step 4).
-- **Codex** *(default)* — thin `codex exec`, read-only. Reads the persona from `AGENTS.md`.
-- **Claude** — headless `claude -p`, read-only. Gets the persona as a system prompt.
+- **Codex** *(optional)* — thin `codex exec`, read-only. Reads the persona from `AGENTS.md`.
+- **Claude** *(default)* — headless `claude -p`, read-only. Gets the persona as a system prompt.
 
 Whatever they pick, also make sure **`claude`** is installed if possible — it's the
 default *fallback* brain (used when the primary is out of tokens) and backs up the
@@ -239,8 +239,10 @@ Everything is env-overridable (`NULVOICEAGENT_*`). Common ones:
 |---|---|---|
 | `NULVOICEAGENT_STT_URL` | `http://127.0.0.1:48450/inference` | NulSpeech2Text endpoint |
 | `NULVOICEAGENT_KOKORO_URL` | `http://127.0.0.1:48490/speak` | Kokoro TTS endpoint |
-| `NULVOICEAGENT_CHAT_BRAIN` | `codex` | `hermes` \| `codex` \| `claude` |
-| `NULVOICEAGENT_CMD_BRAIN` | `codex` | classifier brain (`codex` \| `claude`) |
+| `NULVOICEAGENT_CODEX_ENABLED` | `0` | allow the `codex` and `hermes` brains; while off they run on `claude` |
+| `NULVOICEAGENT_CLAUDE_MODEL` | `opus` | model for every Claude call |
+| `NULVOICEAGENT_CHAT_BRAIN` | `claude` | `hermes` \| `codex` \| `claude` |
+| `NULVOICEAGENT_CMD_BRAIN` | `claude` | classifier brain (`codex` \| `claude`) |
 | `NULVOICEAGENT_CHAT_FALLBACK` / `_CMD_FALLBACK` | `claude` | brain to retry on when the primary is out of tokens |
 | `NULVOICEAGENT_VOICE` / `_SPEED` / `_PITCH` | profile | override the active voice profile |
 | `NULVOICEAGENT_TTS_SINK` | *(default sink)* | play into a named PipeWire sink |

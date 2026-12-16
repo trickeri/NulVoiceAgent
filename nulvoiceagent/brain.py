@@ -1,4 +1,4 @@
-"""The reasoning brain — pluggable, headless. codex (default) or claude.
+"""The reasoning brain — pluggable, headless. claude (default, Opus), codex or hermes.
 
 Two jobs:
   chat(text)            -> spoken reply (read-only, remembers context across turns)
@@ -10,7 +10,10 @@ Safety: both backends run read-only.
 Command mode never lets the model *do* anything — it only picks a name from a
 fixed enum; nulvoiceagent.actions is the gate that maps name -> allowlisted command.
 
-Fallback: the default brains (Hermes/Codex, both on the Codex provider) fail when
+Codex usage: nothing here calls Codex (or Hermes, whose provider is Codex) unless
+config.CODEX_ENABLED is on; _allowed() and complete() swap in Claude while it's off.
+
+Fallback: the Hermes/Codex brains (both on the Codex provider) fail when
 the Codex session runs out of tokens. When a primary raises BrainUnavailable (out
 of tokens / usage limit / hard error) the SAME turn is retried on the fallback
 brain (config.CHAT_FALLBACK / CMD_FALLBACK, default "claude" — a separate provider)
@@ -324,6 +327,7 @@ _PROVIDER_NOTICE_RE = re.compile(
     r"claude\.ai/settings|chatgpt\.com/(?:codex|explore)|cc_cli_limit|"
     r"you've hit your (?:monthly|weekly|daily|usage|spend)",
     re.IGNORECASE)
+_NO_SESSION_RE = re.compile(r"no conversation found|not a valid (?:uuid|session)", re.IGNORECASE)
 _OUT_OF_BUDGET_LINE = "Claude has hit its usage limit, Trickery."
 
 
@@ -345,6 +349,51 @@ def _split_system(text: str) -> tuple[str, str]:
     return said, (sep + rest).strip() if sep else ""
 
 
+def _claude_run(prompt: str, system: str, *, model: str, effort: str, tools: str = "",
+                extra: list[str] | None = None,
+                timeout: float | None = None) -> subprocess.CompletedProcess:
+    """One headless `claude -p` call. `tools` is the whole tool set ("" = none), so
+    nothing outside it exists for the model. No setting sources or MCP servers: they
+    add seconds and tokens per turn, and his global Stop hook would announce it."""
+    cmd = ["claude", "-p", prompt, "--output-format", "json",
+           "--append-system-prompt", system, "--tools", tools,
+           "--disallowed-tools", "Write,Edit,NotebookEdit,Bash",
+           "--strict-mcp-config", "--setting-sources", ""]
+    if tools:
+        cmd += ["--allowed-tools", tools]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
+    # A fixed cwd, because `--resume` only finds sessions started in the same folder.
+    # stdin closed: an open one costs claude a 3s wait.
+    return subprocess.run(cmd + (extra or []), capture_output=True, text=True,
+                          timeout=timeout, cwd=str(config.REPO_DIR),
+                          stdin=subprocess.DEVNULL)
+
+
+def _claude_reply(proc: subprocess.CompletedProcess) -> tuple[str, str | None]:
+    """(reply, session id) from a `claude -p` JSON result. Raises BrainUnavailable on
+    an error that isn't a budget notice, so a raw API error is never read aloud."""
+    try:
+        d = json.loads(proc.stdout)
+        raw, sid = (d.get("result") or "").strip(), d.get("session_id")
+        failed = bool(d.get("is_error"))
+    except (json.JSONDecodeError, AttributeError):
+        raw, sid, failed = proc.stdout.strip(), None, False
+    reply = _scrub_provider_notice(raw)
+    if (failed or proc.returncode != 0 or not reply) and reply != _OUT_OF_BUDGET_LINE:
+        detail = (raw or proc.stderr or "").strip()[-160:]
+        raise BrainUnavailable(f"claude failed ({proc.returncode}): {detail}")
+    return reply, sid
+
+
+# Claude's web search tells it to end with a "Sources:" list of links, which would be
+# read aloud.
+_SOURCES_RE = re.compile(r"\n\s*[*_#]*sources[*_]*:[*_]*\s*(?:\n\s*)?(?=[-*\[]|https?://).*\Z", re.IGNORECASE | re.DOTALL)
+_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(https?://[^)\s]+\)")
+
+
 def _claude_chat(text: str, reset: bool) -> str:
     sid = None if reset else _session_for_turn()
     # Claude Code reads a user turn full of [SYSTEM] instructions as a prompt to
@@ -353,22 +402,22 @@ def _claude_chat(text: str, reset: bool) -> str:
     # user turn is only what he said.
     said, framing = _split_system(text)
     system = PERSONA + ("\n\n" + framing if framing else "")
-    cmd = ["claude", "-p", said or text, "--output-format", "json",
-           "--append-system-prompt", system,
-           "--allowed-tools", "Read,Grep,Glob,WebSearch,WebFetch",
-           "--disallowed-tools", "Write,Edit,NotebookEdit,Bash"]
-    if config.CHAT_MODEL:
-        cmd += ["--model", config.CHAT_MODEL]
-    if sid:
-        cmd += ["--resume", sid]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    try:
-        d = json.loads(proc.stdout)
-        if not sid and d.get("session_id"):
-            _write_session(d["session_id"])
-        return _scrub_provider_notice((d.get("result") or "").strip())
-    except (json.JSONDecodeError, AttributeError):
-        return _scrub_provider_notice(proc.stdout.strip())
+    # Snapshot off: by default a resumed session keeps the system prompt of its FIRST
+    # turn, which would freeze the pane list, actions and history in the framing.
+    extra = ["--system-prompt-snapshot", "off"]
+    proc = _claude_run(said or text, system, model=config.CHAT_MODEL or config.CLAUDE_MODEL,
+                       effort=config.CHAT_REASONING,
+                       tools="Read,Grep,Glob,WebSearch,WebFetch",
+                       extra=extra + (["--resume", sid] if sid else []))
+    if sid and proc.returncode != 0 and _NO_SESSION_RE.search(f"{proc.stderr}\n{proc.stdout}"):
+        # The saved id is gone, or belongs to another CLI (a leftover codex session).
+        _log(f"session: claude can't resume {sid[:8]} -> fresh session")
+        reset_session()
+        return _claude_chat(text, True)
+    reply, new = _claude_reply(proc)
+    if not sid and new:
+        _write_session(new)
+    return _MD_LINK_RE.sub(r"\1", _SOURCES_RE.sub("", reply)).replace("**", "").strip()
 
 
 def _claude_classify(text: str, names: list[str]) -> dict:
@@ -377,16 +426,11 @@ def _claude_classify(text: str, names: list[str]) -> dict:
         "Respond with ONLY a JSON object: "
         '{"action":"<name|none>","say":"<short confirmation>"}. No other text.'
     )
-    cmd = ["claude", "-p", text, "--output-format", "json",
-           "--append-system-prompt", sys_prompt,
-           "--disallowed-tools", "Write,Edit,Bash,Read,Grep,Glob,NotebookEdit"]
-    if config.CMD_MODEL:
-        cmd += ["--model", config.CMD_MODEL]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    try:
-        result = json.loads(proc.stdout).get("result", "")
-    except json.JSONDecodeError:
-        result = proc.stdout
+    result, _ = _claude_reply(_claude_run(
+        text, sys_prompt, model=config.CMD_MODEL or config.CLAUDE_MODEL,
+        effort=config.CMD_REASONING, extra=["--no-session-persistence"]))
+    if result == _OUT_OF_BUDGET_LINE:
+        return {"action": "none", "say": result}
     return _parse_action(result, names)
 
 
@@ -498,6 +542,12 @@ _CHAT = {"hermes": _hermes_chat, "claude": _claude_chat, "codex": _codex_chat}
 _CLASSIFY = {"claude": _claude_classify, "codex": _codex_classify}
 
 
+def _allowed(name: str) -> str:
+    """`name`, or "claude" in place of a brain that spends Codex usage while
+    config.CODEX_ENABLED is off."""
+    return "claude" if name in ("codex", "hermes") and not config.CODEX_ENABLED else name
+
+
 def _run_fallback_chat(fb: str, text: str) -> str:
     """Run the fallback chat brain standalone, without disturbing the primary's
     saved session. The fallback shares no session with the primary — and codex/
@@ -515,9 +565,9 @@ def _run_fallback_chat(fb: str, text: str) -> str:
 
 
 def _chat_dispatch(text: str, reset: bool) -> str:
-    primary = config.CHAT_BRAIN
-    backend = _CHAT.get(primary, _codex_chat)
-    fb = config.CHAT_FALLBACK
+    primary = _allowed(config.CHAT_BRAIN)
+    backend = _CHAT.get(primary, _claude_chat)
+    fb = _allowed(config.CHAT_FALLBACK)
     usable_fb = bool(fb) and fb != primary and fb in _CHAT
 
     # Primary is known to be out of tokens -> don't pay its retry loop again.
@@ -793,10 +843,10 @@ def chat_act(text: str, names: list[str],
 
 
 def classify(text: str, names: list[str]) -> dict:
-    # Command mode stays deterministic — fall back to codex if misconfigured.
-    primary = config.CMD_BRAIN
-    backend = _CLASSIFY.get(primary, _codex_classify)
-    fb = config.CMD_FALLBACK
+    # Command mode stays deterministic — fall back to claude if misconfigured.
+    primary = _allowed(config.CMD_BRAIN)
+    backend = _CLASSIFY.get(primary, _claude_classify)
+    fb = _allowed(config.CMD_FALLBACK)
     usable_fb = bool(fb) and fb != primary and fb in _CLASSIFY
 
     # Same circuit breaker as chat: a known-dry primary is skipped outright rather
@@ -824,12 +874,28 @@ def classify(text: str, names: list[str]) -> dict:
     return out
 
 
-def complete(instruction: str, system_prompt: str, claude_model: str = "") -> str:
-    """Stateless text processing: Codex first, then Claude on failure.
+def complete(instruction: str, system_prompt: str, claude_model: str = "",
+             timeout: float = 180) -> str:
+    """Stateless text processing on Claude (Codex first when CODEX_ENABLED is on).
 
     Keep this separate from chat sessions and the spoken persona: memory output
     can be markdown, and summaries must not inherit earlier conversation.
     """
+    if config.CODEX_ENABLED:
+        reply = _codex_complete(instruction, system_prompt, timeout)
+        if reply:
+            return reply
+    proc = _claude_run(instruction, system_prompt, model=claude_model or config.CLAUDE_MODEL,
+                       effort=config.CHAT_REASONING, extra=["--no-session-persistence"],
+                       timeout=timeout)
+    reply, _ = _claude_reply(proc)
+    if reply == _OUT_OF_BUDGET_LINE or _PROVIDER_NOTICE_RE.search(reply[:200]):
+        raise BrainUnavailable("claude returned no usable answer")
+    return reply
+
+
+def _codex_complete(instruction: str, system_prompt: str, timeout: float) -> str:
+    """complete() on Codex; "" when it couldn't answer, so Claude takes the turn."""
     with tempfile.TemporaryDirectory(prefix="nulvoiceagent-") as directory:
         out_path = os.path.join(directory, "reply.txt")
         cmd = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check",
@@ -838,7 +904,7 @@ def complete(instruction: str, system_prompt: str, claude_model: str = "") -> st
         try:
             proc = subprocess.run(
                 cmd + [system_prompt + "\n\n" + instruction],
-                capture_output=True, text=True, timeout=180)
+                capture_output=True, text=True, timeout=timeout)
             if proc.returncode != 0:
                 _check_available("codex", proc, system_prompt + "\n\n" + instruction)
             reply = _read_out(out_path, proc)
@@ -847,27 +913,13 @@ def complete(instruction: str, system_prompt: str, claude_model: str = "") -> st
             return reply
         except (BrainUnavailable, OSError, subprocess.SubprocessError) as error:
             _note_fallback("codex", "claude", error)
-    cmd = ["claude", "-p", instruction, "--output-format", "json",
-           "--append-system-prompt", system_prompt,
-           "--disallowed-tools", "Write,Edit,NotebookEdit,Bash,Read,Grep,Glob"]
-    if claude_model:
-        cmd += ["--model", claude_model]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    if proc.returncode != 0:
-        raise BrainUnavailable(f"claude failed ({proc.returncode})")
-    try:
-        reply = (json.loads(proc.stdout).get("result") or "").strip()
-    except (json.JSONDecodeError, AttributeError):
-        reply = proc.stdout.strip()
-    if not reply or _PROVIDER_NOTICE_RE.search(reply[:200]):
-        raise BrainUnavailable("claude returned no usable answer")
-    return reply
+            return ""
 
 
 def summarize(text: str) -> str:
     """Compress a Claude Code assistant message into a SPOKEN 2-3 sentence summary
     for the user (who didn't read it), leading with anything Claude is waiting on
-    from him and any gotchas. Codex first, Claude fallback, read-only."""
+    from him and any gotchas. Read-only."""
     text = (text or "").strip()
     if not text:
         return ""
@@ -896,7 +948,7 @@ def summarize(text: str) -> str:
 
 def condense(text: str, focus: str = "") -> str:
     """Retell page/article CONTENT as short spoken prose — the "narrate a summary
-    of this" path. Same Codex-first read-only mechanics as summarize(),
+    of this" path. Same read-only mechanics as summarize(),
     but for arbitrary page text rather than a Claude Code completion.
 
     The wrapping matters for the same reason it does in summarize(): a page often
