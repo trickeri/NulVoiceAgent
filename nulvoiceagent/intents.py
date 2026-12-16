@@ -956,6 +956,53 @@ def try_translate(text: str) -> Optional[Intent]:
     return Intent("", ["nultranslate", "--lang", lang])
 
 
+# --- Stream chat translate: read foreign viewer messages aloud in English ----- #
+# "translate stream chat" / "translate the chat" -> chattranslate (hub backlog ->
+# one Opus call -> spoken). Works inline like narrate, so the reply is spoken by
+# the normal turn and a hotkey press interrupts it. Whole utterance only.
+_RE_TRANSLATE_CHAT = re.compile(
+    r"^(?:(?:hey|ok|okay|hermes|please|can you|could you)\s+)*"
+    r"translate\s+(?:(?:the|my|our|this|that|last|latest|recent|new)\s+)*"
+    r"(?:(?:live\s*)?(?:stream|steam|twitch|youtube|kick)\s*)?chats?"
+    r"(?:\s+(?:messages?|for me|please|now|to english|into english))*$")
+
+
+# "stream chat translate on/off" -> the dock's auto-translate. Any word order, but
+# every word must be one of these, so a sentence about translating stays chat.
+# Naming one platform only switches posting translations into that chat.
+_TRANSLATE_AUTO_WORDS = {
+    "hey", "hermes", "please", "can", "could", "you", "the", "my", "our", "turn", "switch", "set",
+    "to", "auto", "automatic", "automatically", "stream", "steam", "live", "livestream", "twitch",
+    "youtube", "tube", "kick", "dock", "post", "posting", "in", "for", "chat", "chats", "translate", "translates", "translation",
+    "translations", "translator", "translating", "autotranslate", "on", "off", "enable", "disable",
+    "start", "stop", "now",
+}
+
+
+def try_translate_auto(text: str) -> Optional[Intent]:
+    words = _norm(text).split()
+    have = set(words)
+    if (not words or len(words) > 12 or not have <= _TRANSLATE_AUTO_WORDS
+            or not have & {"chat", "chats", "youtube", "tube", "twitch", "kick"}
+            or not any("translat" in w for w in words)):
+        return None
+    on, off = bool(have & {"on", "enable", "start"}), bool(have & {"off", "disable", "stop"})
+    if on == off:                                # neither, or both
+        return None
+    from . import chattranslate
+    named = [p for p in ("youtube", "twitch", "kick")
+             if p in have or (p == "youtube" and "tube" in have)]
+    return Intent(chattranslate.set_auto(on, named[0] if len(named) == 1 else ""), [])
+
+
+def try_translate_chat(text: str) -> Optional[Intent]:
+    if not _RE_TRANSLATE_CHAT.match(_norm(text)):
+        return None
+    from . import chattranslate, state           # local: keeps import order simple
+    state.thinking()
+    return Intent(chattranslate.handle(), [])
+
+
 _RE_NARR_PAUSE = re.compile(r"^(?:pause|hold\s+(?:on|up)|wait)\b", re.IGNORECASE)
 _RE_NARR_RESUME = re.compile(
     r"^(?:resume|continue|unpause|carry\s+on|go\s+on|go\s+ahead|"
@@ -1272,6 +1319,8 @@ _PARSERS: list[Parser] = [
     try_voice_switch,
     try_clip,
     try_reboot_prep,
+    try_translate_auto,
+    try_translate_chat,
     try_translate,
     try_stream_command,
     try_obs_camera_bg,
