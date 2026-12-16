@@ -399,12 +399,15 @@ def _is_subagent_completion(payload: dict) -> bool:
 # Transcript `entrypoint` values that mean "no human is watching this session":
 # `claude -p` / the Agent SDK record `sdk-cli` (and friends), while a real
 # terminal session records `cli`. Anything unknown is treated as interactive so a
-# new front-end never goes silently unannounced.
-_HEADLESS_ENTRYPOINTS = ("sdk",)
+# new front-end never goes silently unannounced. Codex transcripts have no
+# `entrypoint`; _transcript_entrypoint maps their session_meta `source` to
+# `codex-exec` (`codex exec`) / `codex-subagent`, and an interactive one to `codex-cli`.
+_HEADLESS_ENTRYPOINTS = ("sdk", "codex-exec", "codex-subagent")
 
 
 def _transcript_entrypoint(path: str | None) -> str:
-    """First `entrypoint` recorded in a Claude transcript ('cli', 'sdk-cli', ...).
+    """First `entrypoint` recorded in a Claude transcript ('cli', 'sdk-cli', ...), or
+    'codex-<source>' for a Codex one.
 
     Reads lazily and stops at the first hit — the guard runs before we fork, so it
     must not pay for parsing a long transcript."""
@@ -417,9 +420,15 @@ def _transcript_entrypoint(path: str | None) -> str:
                 if not ln:
                     continue
                 try:
-                    ep = json.loads(ln).get("entrypoint")
-                except json.JSONDecodeError:
+                    row = json.loads(ln)
+                    ep = row.get("entrypoint")
+                except (json.JSONDecodeError, AttributeError):
                     continue
+                if row.get("type") == "session_meta":       # Codex, always line 1
+                    src = (row.get("payload") or {}).get("source")
+                    if isinstance(src, dict):               # {"subagent": ...}
+                        src = next(iter(src), "")
+                    return f"codex-{src}"
                 if isinstance(ep, str) and ep.strip():
                     return ep.strip()
     except OSError:
@@ -428,13 +437,56 @@ def _transcript_entrypoint(path: str | None) -> str:
 
 
 def _is_headless_run(payload: dict) -> bool:
-    """True for a non-interactive Claude run — `claude -p` or the Agent SDK.
+    """True for a non-interactive run — `claude -p`, the Agent SDK or `codex exec`.
 
     Those fire the same Stop hook as a real session, so without this any tool that
     shells out to `claude -p` makes the machine announce a completion the user
-    never asked for (e.g. JobHunter's job-posting enrichment, one per refresh)."""
+    never asked for (e.g. JobHunter's job-posting enrichment, one per refresh, or a
+    subagent's `codex exec` image generations, each announced as the pane it ran in)."""
     return _transcript_entrypoint(payload.get("transcript_path")).lower().startswith(
         _HEADLESS_ENTRYPOINTS)
+
+
+def _woken_by_background(path: str | None) -> bool:
+    """True when the turn that just stopped was started by a background event (a
+    subagent handing back, a background command finishing, a message from another
+    Claude) and not by the user.
+
+    With background agents the MAIN session wakes, comments and stops once per
+    hand-back, each a genuine `Stop` event, so _is_subagent_completion can't see it.
+    Claude Code stamps who opened a turn as `origin.kind` on the user row: "human",
+    "task-notification" or "peer". Walk back to the newest stamp; something he typed
+    while the turn was running (a queued_command attachment) makes it his. Anything
+    unrecognised counts as his, so an unknown front-end is never silenced."""
+    if not path:
+        return False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return False
+    for ln in reversed(lines):
+        if '"origin"' not in ln and '"promptSource"' not in ln:
+            continue
+        try:
+            row = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict) or row.get("isSidechain"):
+            continue
+        if row.get("type") == "attachment":
+            att = row.get("attachment") or {}
+            if att.get("type") == "queued_command" \
+                    and (att.get("origin") or {}).get("kind") == "human":
+                return False
+            continue                 # background news arriving mid-turn: not the opener
+        if row.get("type") != "user":
+            continue
+        kind = (row.get("origin") or {}).get("kind")
+        if kind or row.get("promptSource"):
+            return kind in ("task-notification", "peer") or (
+                not kind and row.get("promptSource") == "system")
+    return False
 
 
 def _ends_with_question(text: str) -> bool:
@@ -702,7 +754,7 @@ def run(payload: dict, default_who: str = "Claude") -> None:
         _log("skip: subagent completion")
         return
     if _is_headless_run(payload):
-        _log("skip: headless run (claude -p / SDK)")
+        _log("skip: headless run (claude -p / SDK / codex exec)")
         return
     if not config.DONE_ENABLE or is_muted():
         return
@@ -749,7 +801,11 @@ def run_detached(payload: dict, default_who: str = "Claude") -> None:
         _log("skip detach: subagent completion")
         return
     if _is_headless_run(payload):
-        _log("skip detach: headless run (claude -p / SDK)")
+        _log("skip detach: headless run (claude -p / SDK / codex exec)")
+        return
+    # Checked here and not in the child: by then the next wake-up may have opened.
+    if _woken_by_background(payload.get("transcript_path")):
+        _log("skip detach: turn was started by a background agent/task, not by him")
         return
     if not config.DONE_ENABLE or is_muted():
         return                       # don't even fork when off / muted
