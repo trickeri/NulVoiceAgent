@@ -1348,6 +1348,60 @@ def try_reboot_prep(text: str) -> Optional[Intent]:
     return Intent(f"Telling {who} to commit and push. I'll close each one when it's done.", [])
 
 
+# --- Rice: switch the whole-desktop color theme ------------------------------- #
+# "change theme red", "switch the color scheme to purple", "orange theme" ->
+# `nultheme <scheme>`. The WHOLE utterance must be a theme command (plus polite
+# filler), so chat or dictation that merely mentions a theme never flips the desktop.
+# New scheme in nultheme -> add its spoken names here.
+_THEMES = {
+    "red": "red", "read": "red",                       # STT homophone
+    "orange": "orange", "green": "green",
+    "purple": "purple", "violet": "purple",
+    "cyan": "cyan", "sian": "cyan", "cyanne": "cyan", "blue": "cyan",
+    "teal": "cyan", "nuldrums": "cyan", "default": "cyan",
+    "black and white": "bw", "bw": "bw", "b w": "bw",
+    "mono": "mono", "monochrome": "mono", "gray": "mono", "grey": "mono",
+}
+_THEME_SAY = {"bw": "black and white", "mono": "monochrome"}
+# Colors with no scheme: answered with the real choices instead of going to chat.
+_THEME_MISSING = ("yellow", "pink", "white", "black", "gold", "brown", "magenta")
+_THEME_COLOR = "(?P<color>" + "|".join(
+    sorted([*_THEMES, *_THEME_MISSING], key=len, reverse=True)) + ")"
+_THEME_NOUN = (r"(?:(?:the|my|our|a)\s+)?(?:(?:system|desktop|rice|whole|global)\s+)*"
+               r"(?:colou?r\s+(?:scheme|theme)|theme(?:\s+colou?r)?|scheme|rice)"
+               r"(?:\s+(?:of|for|on)\s+(?:the|my|our)\s+(?:rice|desktop|system|computer))?")
+_THEME_VERB = r"(?:(?:change|switch|set|make|turn|swap|use|go|put on)\s+)+"
+_THEME_LEAD = (r"^(?:(?:hey|ok|okay|so|um|uh|hermes|miku|aurinex|please|"
+               r"(?:can|could|would) you|let s|lets)\s+)*")
+_THEME_TAIL = r"(?:\s+(?:please|now|thanks|thank you|for me))*$"
+_RE_THEMES = [re.compile(_THEME_LEAD + body + _THEME_TAIL) for body in (
+    # "change (the) theme (to) red"
+    rf"{_THEME_VERB}{_THEME_NOUN}\s+(?:(?:back\s+)?to\s+)?(?:the\s+)?{_THEME_COLOR}"
+    r"(?:\s+(?:theme|one))?",
+    # "switch to (the) red theme" / "red theme"
+    rf"(?:{_THEME_VERB})?(?:(?:back\s+)?to\s+)?(?:the\s+)?{_THEME_COLOR}\s+"
+    r"(?:theme|colou?r (?:scheme|theme))",
+    # "theme red"
+    rf"theme\s+(?:to\s+)?{_THEME_COLOR}",
+)]
+
+
+def try_theme(text: str) -> Optional[Intent]:
+    norm = _norm(text)
+    for rx in _RE_THEMES:
+        m = rx.match(norm)
+        if not m:
+            continue
+        color = m.group("color")
+        scheme = _THEMES.get(color)
+        if scheme is None:
+            return Intent(f"There's no {color} theme. I have red, orange, green, purple, "
+                          "cyan, black and white, and monochrome.", [])
+        name = "blue" if color == "blue" else _THEME_SAY.get(scheme, scheme)
+        return Intent(f"Switching to the {name} theme.", ["nultheme", scheme])
+    return None
+
+
 # Registered parsers, tried in order. Order matters: resize (needs a resize verb +
 # existing-doc words) is checked before new (needs a create verb) — they're
 # otherwise mutually exclusive. try_clip is near the front — a unique bare word.
@@ -1360,6 +1414,7 @@ _PARSERS: list[Parser] = [
     try_record,
     try_narrate,
     try_voice_switch,
+    try_theme,
     try_clip,
     try_reboot_prep,
     try_translate_auto,
